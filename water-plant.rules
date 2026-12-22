@@ -1,0 +1,78 @@
+# sc-oec ready rules for the water plant (pump house).
+# Placeholder addresses only (RFC 5737). Replace with your own.
+# Register names follow the sc-psc baseline:
+#   hr:0   pump 1 mode (1 = auto)        hr:1   tank high level limit
+#   hr:2   chlorine dose setpoint        coil:0 low-level trip enabled (alarm)
+#   hr:100 PLC logic checksum (CRC)
+
+# sc-psc reports the PLC by name; map it to its address so that events
+# from sc-mww and Zeek (which use addresses) link to it.
+plc_alias = pumphouse-plc 192.0.2.50
+
+# 1) Unexpected writer, then the plant state drifts.
+rule = WRITER-THEN-DRIFT
+type = Pair
+severity = high
+key = plc
+window = 300
+title = A host that may not write changed the PLC, and the plant state then drifted
+step1 = MODBUS-UNEXPECTED-WRITER
+step2 = PSC-DRIFT
+why = A write from an unknown host was followed by a changed PLC value.
+  The write probably caused the change, so the process may no longer run
+  as designed.
+check = Identify the writing host and isolate it if unknown; restore the
+  drifted value from the baseline with operations; keep the Zeek and PCAP
+  evidence (pcap-seal).
+
+# 2) Write, setpoint or mode changed, then an alarm turned off:
+#    alarm suppression (the attacker hides what they changed).
+rule = ALARM-SUPPRESSION
+type = Sequence
+severity = critical
+key = plc
+window = 600
+title = A setpoint or mode was changed and then an alarm was switched off
+step1 = MODBUS-WRITE, MODBUS-UNEXPECTED-WRITER
+step2 = PSC-DRIFT
+step2.register = hr:0, hr:1, hr:2
+step3 = PSC-DRIFT
+step3.register = coil:0
+step3.actual = 0
+why = Changing how the plant runs and then turning off the alarm that would
+  show it is a known attack pattern. Operators may see a normal screen
+  while the process is unsafe.
+check = Go to the plant or call the operator now: check tank level and
+  chlorine dose by hand; turn the alarm back on; treat it as a safety
+  incident.
+
+# 3) Write burst, then the PLC logic changed.
+rule = BURST-THEN-LOGIC-CHANGE
+type = Pair
+severity = critical
+key = plc
+window = 600
+title = A burst of writes was followed by a change to the PLC logic
+step1 = MODBUS-WRITE-BURST
+step2 = PSC-DRIFT
+step2.register = hr:100
+why = A new PLC program can change any part of the process and survive a
+  restart. A burst of writes just before fits a program download.
+check = Compare the PLC program with the saved known-good copy; ask if any
+  engineering work was planned; do not restart the PLC until checked.
+
+# 4) Repeated failed logins on the engineering workstation, then that
+#    workstation sends a Modbus write.
+rule = EWS-LOGIN-FAILS-THEN-WRITE
+type = Pair
+severity = high
+key = host
+window = 900
+title = Failed logins on a workstation, then it wrote to a PLC
+step1 = WAZUH-AUTH-FAIL
+step1.count = 3
+step2 = MODBUS-WRITE, MODBUS-UNEXPECTED-WRITER
+why = Someone may have guessed a password on the workstation and then used
+  it to change the PLC.
+check = Ask who is logged in on the workstation; check the login history
+  in Wazuh; check the written values with sc-psc.

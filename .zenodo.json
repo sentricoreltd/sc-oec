@@ -1,0 +1,20 @@
+{
+  "title": "sc-oec: OT Event Correlator",
+  "upload_type": "software",
+  "description": "Rule-based, explainable event correlator for OT: links Modbus writes, plant-state drift and security alerts into incidents with a plain-language timeline, using Single, Pair, Threshold and Sequence rules.",
+  "creators": [
+    {
+      "name": "Abdi, Abdiaziz",
+      "affiliation": "Sentricore Limited"
+    }
+  ],
+  "license": "Apache-2.0",
+  "keywords": [
+    "event correlation",
+    "OT security",
+    "ICS",
+    "Modbus",
+    "incident detection"
+  ],
+  "access_right": "open"
+}

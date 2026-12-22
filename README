@@ -1,0 +1,107 @@
+sc-oec 0.1.0 - OT Event Correlator
+
+Introduction
+------------
+sc-oec links single events into incidents. One alert alone (a write, a
+changed value, a failed login) is often harmless; the same events in a
+certain order, close in time, on the same PLC or host, tell a story.
+sc-oec finds those stories with rules from a plain rules file.
+
+Input is JSON lines, from one or more files or standard input:
+
+  sc-mww alerts       type = the alert rule, e.g. MODBUS-UNEXPECTED-WRITER
+  sc-psc findings     type = PSC-DRIFT / PSC-MISSING / PSC-NEW
+                      (sc-psc 0.1.1 or newer, which adds the time)
+  Zeek modbus.log     type = MODBUS-WRITE or MODBUS-READ
+  Wazuh alerts.json   type = WAZUH-AUTH-FAIL for authentication_failed
+                      groups, otherwise WAZUH-<rule id>
+  syslog JSON         {"host", "message", "ts"}: type = SYSLOG, or the
+                      value of "event" if given
+  generic             any JSON with "type", "ts" and fields
+
+Every event gets a type, a time, a host (who acted) and a PLC (what was
+acted on). Each incident is printed as a JSON line and/or a readable
+block: the title, the timeline of the linked events, why it matters and
+what to check first.
+
+Rules file
+----------
+Blocks of 'name = value' lines, separated by blank lines. '#' starts a
+comment line; a line starting with a space continues the value above.
+
+  rule      unique name (shown as the incident name)
+  type      Single (1 step), Pair (2 steps), Threshold (1 step with a
+            count), Sequence (2 or more steps in order)
+  severity  low, medium, high or critical
+  key       host, plc, or host,plc: events are linked only when these
+            fields are the same
+  window    seconds from the first linked event to the last
+  dedup     seconds to stay quiet after an incident for the same rule and
+            key (default: window)
+  title, why, check   the plain story
+  stepN     event types for step N (comma list)
+  stepN.count         events needed for step N (default 1)
+  stepN.FIELD         field must be one of a comma list (e.g. register)
+  stepN.FIELD~        field must match a regular expression
+
+  plc_alias = NAME ADDRESS   (outside rule blocks) maps a PLC name, as
+  sc-psc reports it, to its address, so all sources use the same key.
+
+A Threshold window slides: old events drop out as new ones come. When a
+later step is not reached within the window, the rule starts again.
+
+Ready rules: water-plant.rules
+------------------------------
+  WRITER-THEN-DRIFT (high)            unexpected writer, then any drift
+                                      on that PLC within 5 min
+  ALARM-SUPPRESSION (critical)        a write, then drift on a mode,
+                                      limit or setpoint register, then the
+                                      alarm coil drifts to 0, within 10 min
+  BURST-THEN-LOGIC-CHANGE (critical)  write burst, then the logic CRC
+                                      register changes, within 10 min
+  EWS-LOGIN-FAILS-THEN-WRITE (high)   3 failed logins on a host, then
+                                      that host writes Modbus, within 15 min
+
+Register numbers and addresses in this file are placeholders; edit them
+to match your sc-psc baseline and network.
+
+Status
+------
+0.1.0 is tested with sample events on a workstation. It has not yet
+been run on live plant data or deployed on the testbed.
+
+Availability and licence
+------------------------
+sc-oec is distributed under the Apache
+License, Version 2.0 (see the file COPYING).
+
+Installation
+------------
+sc-oec needs Python 3.8 or newer and nothing else (standard library only).
+
+  install -m 0755 sc-oec /usr/local/bin/sc-oec
+  install -m 0644 water-plant.rules /etc/sc-oec/water-plant.rules
+
+To run the tests:
+
+  cd sc-oec && python3 -m unittest discover -s tests -v
+
+Usage
+-----
+  sc-oec -r RULES [--sort] [--format both|json|text] [--check] [FILE ...]
+
+  -r, --rules   rules file (required)
+  --sort        read all input first and sort it by time (for several
+                files that each are in time order)
+  --format      both (default), json or text
+  --check       only check the rules file
+  --version, -h version and help
+
+Example:
+
+  sc-oec -r water-plant.rules --sort mww.json psc.json modbus.log
+
+Citing sc-oec
+-------------
+If you use sc-oec in research, please cite it (see CITATION.cff, or
+"Cite this repository" on GitHub). Each release has its own DOI.

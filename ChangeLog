@@ -1,0 +1,9 @@
+--- version 0.1.0
+
+* first release. Rule types Single, Pair, Threshold (sliding window) and
+  Sequence, keyed by host and/or PLC, with step filters (value lists and
+  regular expressions), dedup window and PLC name aliases. Input from
+  sc-mww, sc-psc, Zeek modbus.log, Wazuh alerts and syslog JSON. Ready
+  water-plant rules (writer then drift, alarm suppression, burst then
+  logic change, failed logins then write). Incidents with timeline, why
+  and first checks, as JSON and readable text. Tests.

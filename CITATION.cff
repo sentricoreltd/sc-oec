@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "sc-oec: OT Event Correlator"
+abstract: "Rule-based, explainable event correlator for OT: links Modbus writes, plant-state drift and security alerts into incidents with a plain-language timeline, using Single, Pair, Threshold and Sequence rules."
+type: software
+authors:
+  - family-names: Abdi
+    given-names: Abdiaziz
+    affiliation: Sentricore Limited
+version: 0.1.0
+date-released: 2026-12-22
+license: Apache-2.0
+keywords: [event correlation, OT security, ICS, Modbus, incident detection]

@@ -1,0 +1,5 @@
+{"ts": 1798000000.0, "id.orig_h": "192.0.2.10", "id.resp_h": "192.0.2.50", "func": "READ_HOLDING_REGISTERS"}
+{"tool": "sc-mww", "rule": "MODBUS-UNEXPECTED-WRITER", "severity": "high", "ts": 1798000010.0, "src": "198.51.100.7", "dst": "192.0.2.50", "func": "WRITE_SINGLE_REGISTER", "what": "198.51.100.7 sent WRITE_SINGLE_REGISTER to 192.0.2.50, but 198.51.100.7 is not an allowed writer."}
+{"ts": 1798000010.0, "id.orig_h": "198.51.100.7", "id.resp_h": "192.0.2.50", "func": "WRITE_SINGLE_REGISTER"}
+{"tool": "sc-psc", "rule": "PSC-DRIFT", "severity": "high", "ts": 1798000120.0, "plc": "pumphouse-plc", "register": "hr:1", "expected": 450, "actual": 900, "what": "hr:1 (tank high level limit (cm)) on pumphouse-plc is 900; known-good is 450 (allowed +/- 0)."}
+{"tool": "sc-psc", "rule": "PSC-DRIFT", "severity": "high", "ts": 1798000120.0, "plc": "pumphouse-plc", "register": "coil:0", "expected": 1, "actual": 0, "what": "coil:0 (low-level trip enabled) on pumphouse-plc is 0; known-good is 1 (allowed +/- 0)."}

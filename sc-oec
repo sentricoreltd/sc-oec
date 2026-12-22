@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+#
+# sc-oec - OT Event Correlator
+# Copyright (C) 2026 Sentricore Limited
+# Licensed under the Apache License, Version 2.0 (see COPYING).
+#
+# Reads JSON-line events (sc-mww alerts, sc-psc findings, Zeek modbus.log,
+# Wazuh alerts, simple syslog JSON) and links them into incidents with
+# rules from a plain rules file, in the style of SEC (R. Vaarandi).
+# Rule types: Single, Pair, Threshold, Sequence. Every incident tells a
+# plain story: the timeline of linked events, why it matters, first checks.
+
+import argparse
+import json
+import re
+import sys
+import time
+from datetime import datetime
+
+VERSION = "0.1.0"
+TYPES = {"Single": (1, 1), "Pair": (2, 2), "Threshold": (1, 1),
+         "Sequence": (2, 99)}
+
+
+# ---------------------------------------------------------------- events
+
+def parse_ts(v):
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        pass
+    s = str(v).replace("Z", "+00:00")
+    s = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", s)
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def normalise(rec, aliases):
+    """Turn one input record into an event dict with at least
+    type, ts, host, plc, detail. Returns None if not understood."""
+    ev = None
+    tool = rec.get("tool")
+    if tool == "sc-mww":
+        ev = {"type": rec["rule"], "host": rec.get("src"), "plc": rec.get("dst"),
+              "detail": rec.get("what", "")}
+    elif tool == "sc-psc":
+        ev = {"type": rec["rule"], "host": None, "plc": rec.get("plc"),
+              "register": rec.get("register"), "expected": rec.get("expected"),
+              "actual": rec.get("actual"), "detail": rec.get("what", "")}
+    elif "func" in rec and "id.orig_h" in rec:              # Zeek modbus.log
+        func = str(rec["func"])
+        ev = {"type": "MODBUS-WRITE" if func.startswith("WRITE_") else
+              "MODBUS-READ", "host": rec["id.orig_h"], "plc": rec.get("id.resp_h"),
+              "func": func, "detail": "%s %s to %s" % (rec["id.orig_h"], func,
+                                                       rec.get("id.resp_h"))}
+        rec = dict(rec, ts=rec.get("ts"))
+    elif isinstance(rec.get("rule"), dict) and "agent" in rec:  # Wazuh alert
+        r, agent = rec["rule"], rec.get("agent", {})
+        groups = r.get("groups", [])
+        auth_fail = any(g in ("authentication_failed", "authentication_failures")
+                        for g in groups)
+        ev = {"type": "WAZUH-AUTH-FAIL" if auth_fail else "WAZUH-%s" % r.get("id"),
+              "host": agent.get("ip"), "plc": None, "level": r.get("level"),
+              "detail": "%s on %s (Wazuh rule %s, level %s)" % (
+                  r.get("description", ""), agent.get("name", agent.get("ip")),
+                  r.get("id"), r.get("level"))}
+        rec = dict(rec, ts=rec.get("timestamp"))
+    elif "message" in rec:                                    # syslog JSON
+        ev = {"type": rec.get("event", "SYSLOG"), "host": rec.get("host"),
+              "plc": None, "message": rec["message"], "detail": rec["message"]}
+    elif "type" in rec:                                       # generic event
+        ev = dict(rec)
+        ev.setdefault("detail", "")
+    if ev is None:
+        return None
+    ev["ts"] = parse_ts(rec.get("ts"))
+    if ev["ts"] is None:
+        ev["ts"] = time.time()
+    for k in ("host", "plc"):
+        if ev.get(k) in aliases:
+            ev[k] = aliases[ev[k]]
+    return ev
+
+
+# ---------------------------------------------------------------- rules
+
+class Rule:
+    def __init__(self, d, src):
+        def need(k):
+            if k not in d:
+                raise ValueError("%s: rule %s: missing '%s'"
+                                 % (src, d.get("rule", "?"), k))
+            return d[k]
+        self.name = need("rule")
+        self.type = need("type")
+        if self.type not in TYPES:
+            raise ValueError("%s: rule %s: unknown type %s" % (src, self.name, self.type))
+        self.severity = d.get("severity", "medium")
+        self.key = [k.strip() for k in d.get("key", "host").split(",")]
+        self.window = float(need("window")) if self.type != "Single" else 0.0
+        self.dedup = float(d.get("dedup", self.window or 0))
+        self.title = d.get("title", self.name)
+        self.why = d.get("why", "")
+        self.check = d.get("check", "")
+        self.steps = []
+        n = 1
+        while "step%d" % n in d:
+            p = "step%d." % n
+            step = {"types": {t.strip() for t in d["step%d" % n].split(",")},
+                    "count": int(d.get(p + "count", 1)), "eq": {}, "re": {}}
+            for k, v in d.items():
+                if k.startswith(p) and k != p + "count":
+                    field = k[len(p):]
+                    if field.endswith("~"):
+                        step["re"][field[:-1]] = re.compile(v)
+                    else:
+                        step["eq"][field] = {x.strip() for x in v.split(",")}
+            self.steps.append(step)
+            n += 1
+        lo, hi = TYPES[self.type]
+        if not lo <= len(self.steps) <= hi:
+            raise ValueError("%s: rule %s: type %s needs %d..%d steps"
+                             % (src, self.name, self.type, lo, hi))
+        if self.type == "Threshold" and "step1.count" not in d:
+            raise ValueError("%s: rule %s: Threshold needs step1.count"
+                             % (src, self.name))
+
+    def matches(self, step, ev):
+        if ev["type"] not in step["types"]:
+            return False
+        for f, allowed in step["eq"].items():
+            if str(ev.get(f)) not in allowed:
+                return False
+        for f, rx in step["re"].items():
+            if not rx.search(str(ev.get(f, ""))):
+                return False
+        return True
+
+    def key_of(self, ev):
+        vals = [ev.get(k) for k in self.key]
+        return None if any(v in (None, "") for v in vals) else tuple(vals)
+
+
+def load_rules(path):
+    """Rules file: blocks of 'name = value' lines separated by blank lines.
+    Lines starting with # are comments. Values may continue on following
+    lines that start with a space. Top-level 'plc_alias = NAME ADDRESS'
+    lines map PLC names (as sc-psc reports them) to addresses."""
+    rules, aliases, block, last = [], {}, {}, None
+
+    def flush():
+        if block:
+            rules.append(Rule(dict(block), path))
+            block.clear()
+    with open(path, encoding="utf-8") as fh:
+        for num, raw in enumerate(fh, 1):
+            line = raw.rstrip("\n")
+            if line.lstrip().startswith("#"):
+                continue
+            if not line.strip():
+                flush()
+                last = None
+                continue
+            if line[0] in " \t" and last:
+                block[last] += " " + line.strip()
+                continue
+            m = re.match(r"\s*([\w.~]+)\s*=\s*(.*)$", line)
+            if not m:
+                raise ValueError("%s:%d: expected 'name = value'" % (path, num))
+            k, v = m.group(1), m.group(2).strip()
+            if k == "plc_alias" and not block:
+                name, addr = v.split()
+                aliases[name] = addr
+                continue
+            block[k] = v
+            last = k
+    flush()
+    names = [r.name for r in rules]
+    dup = {n for n in names if names.count(n) > 1}
+    if dup:
+        raise ValueError("%s: duplicate rule names: %s" % (path, ", ".join(sorted(dup))))
+    return rules, aliases
+
+
+# ---------------------------------------------------------------- engine
+
+class Correlator:
+    def __init__(self, rules):
+        self.rules = rules
+        self.chains = {}    # (rule, key) -> {"step", "events", "count"}
+        self.fired = {}     # (rule, key) -> ts of last incident
+
+    def event(self, ev):
+        out = []
+        for r in self.rules:
+            key = r.key_of(ev)
+            if key is None:
+                continue
+            ck = (r.name, key)
+            ch = self.chains.get(ck)
+            if ch and r.window and ev["ts"] - ch["events"][0]["ts"] > r.window:
+                if ch["step"] == 0:     # threshold-like: slide the window
+                    ch["events"] = [e for e in ch["events"]
+                                    if ev["ts"] - e["ts"] <= r.window]
+                    ch["count"] = len(ch["events"])
+                    if not ch["events"]:
+                        ch = None
+                else:
+                    ch = None
+                if ch is None:
+                    del self.chains[ck]
+            if ch is None:
+                if not r.matches(r.steps[0], ev):
+                    continue
+                ch = self.chains[ck] = {"step": 0, "events": [], "count": 0}
+            step = r.steps[ch["step"]]
+            if not r.matches(step, ev):
+                continue
+            ch["events"].append(ev)
+            ch["count"] += 1
+            if ch["count"] >= step["count"]:
+                ch["step"] += 1
+                ch["count"] = 0
+            if ch["step"] == len(r.steps):
+                del self.chains[ck]
+                last = self.fired.get(ck)
+                if last is not None and ev["ts"] - last <= r.dedup:
+                    continue
+                self.fired[ck] = ev["ts"]
+                out.append(incident(r, key, ch["events"]))
+        return out
+
+
+def stamp(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(ts))
+
+
+def incident(r, key, events):
+    timeline = ["%s %s: %s" % (stamp(e["ts"]), e["type"], e.get("detail", ""))
+                for e in events]
+    keytext = ", ".join("%s %s" % (k, v) for k, v in zip(r.key, key))
+    story = "%s (%s). %d linked events in %d s: %s" % (
+        r.title, keytext, len(events), int(events[-1]["ts"] - events[0]["ts"]),
+        " -> ".join(e["type"] for e in events))
+    return {"tool": "sc-oec", "version": VERSION, "incident": r.name,
+            "severity": r.severity, "key": dict(zip(r.key, key)),
+            "first_ts": events[0]["ts"], "ts": events[-1]["ts"],
+            "story": story, "timeline": timeline, "why": r.why,
+            "first_check": r.check}
+
+
+def readable(i):
+    lines = ["INCIDENT %s [%s] %s" % (i["incident"], i["severity"], i["story"])]
+    lines += ["  %s" % t for t in i["timeline"]]
+    lines.append("  Why: %s" % i["why"])
+    lines.append("  First check: %s" % i["first_check"])
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="sc-oec",
+        description="OT Event Correlator: link sc-mww, sc-psc, Zeek modbus.log, "
+                    "Wazuh and syslog JSON events into incidents with a plain "
+                    "story, using rules from a rules file.",
+        epilog="Example: cat mww.json psc.json | sc-oec -r water-plant.rules")
+    p.add_argument("files", nargs="*", default=["-"],
+                   help="JSON-line event files, read in order (default: stdin)")
+    p.add_argument("-r", "--rules", required=True, help="rules file")
+    p.add_argument("--sort", action="store_true",
+                   help="sort all events by time before correlating")
+    p.add_argument("--format", choices=["both", "json", "text"], default="both")
+    p.add_argument("--check", action="store_true",
+                   help="only load and check the rules file, then exit")
+    p.add_argument("--version", action="version", version="sc-oec " + VERSION)
+    args = p.parse_args(argv)
+
+    try:
+        rules, aliases = load_rules(args.rules)
+    except (OSError, ValueError, re.error) as e:
+        print("sc-oec: rules error: %s" % e, file=sys.stderr)
+        return 2
+    if args.check:
+        print("sc-oec: %d rules OK" % len(rules))
+        return 0
+
+    def events():
+        for f in args.files:
+            fh = sys.stdin if f == "-" else open(f, encoding="utf-8")
+            with fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    try:
+                        ev = normalise(json.loads(line), aliases)
+                    except (ValueError, KeyError, AttributeError):
+                        continue
+                    if ev:
+                        yield ev
+
+    c = Correlator(rules)
+    stream = sorted(events(), key=lambda e: e["ts"]) if args.sort else events()
+    try:
+        for ev in stream:
+            for i in c.event(ev):
+                if args.format in ("both", "json"):
+                    print(json.dumps(i))
+                if args.format in ("both", "text"):
+                    print(readable(i))
+                sys.stdout.flush()
+    except OSError as e:
+        print("sc-oec: %s" % e, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
