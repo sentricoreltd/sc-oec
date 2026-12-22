@@ -9,5 +9,6 @@ authors:
     affiliation: Sentricore Limited
 version: 0.1.0
 date-released: 2026-12-22
+doi: 10.5281/zenodo.25521599
 license: Apache-2.0
 keywords: [event correlation, OT security, ICS, Modbus, incident detection]
